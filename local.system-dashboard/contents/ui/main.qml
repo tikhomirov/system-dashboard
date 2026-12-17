@@ -24,6 +24,8 @@ PlasmoidItem {
         }
     }
 
-    Plasmoid.backgroundHints: PlasmaCore.Types.DefaultBackground | PlasmaCore.Types.ConfigurableBackground
+    // Фон дашборда рисуется самим компонентом с прозрачностью,
+    // чтобы не добавлять вторую непрозрачную рамку Plasma.
+    Plasmoid.backgroundHints: PlasmaCore.Types.NoBackground
     Plasmoid.title: "System Dashboard"
 }

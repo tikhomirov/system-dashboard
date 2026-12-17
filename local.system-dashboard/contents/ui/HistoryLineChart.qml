@@ -13,7 +13,7 @@ Item {
     property int maximumHistory: 60
 
     Layout.fillWidth: true
-    implicitHeight: Kirigami.Units.gridUnit * 8
+    implicitHeight: Kirigami.Units.gridUnit * 2.5
 
     QuickCharts.SingleValueSource {
         id: valueSource
