@@ -4,8 +4,9 @@
 //! Плазмоид запускает бинарь каждые 1000 мс через executable data engine.
 //!
 //! Внешних зависимостей нет: всё читается из /proc, /sys и стандартных
-//! утилит (df, nvidia-smi, lspci). Команды запускаются в отдельных потоках
-//! с общим дедлайном, чтобы зависшая утилита не блокировала вывод снимка.
+//! утилит (df, nvidia-smi, lspci). Команды запускаются параллельно с общим
+//! дедлайном: по истечении дедлайна зависший процесс убивается и осирочивается,
+//! поэтому он не может пережить коллектор и не блокирует вывод снимка.
 
 mod disk;
 mod gpu;
@@ -14,8 +15,9 @@ mod json;
 mod procfs;
 mod util;
 
-use std::process::Command;
-use std::sync::mpsc;
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,22 +31,102 @@ const COMMAND_DEADLINE: Duration = Duration::from_secs(4);
 /// Окно выборки загрузки ЦП (два замера /proc/stat).
 const CPU_SAMPLE_WINDOW: Duration = Duration::from_millis(500);
 
+/// Запущенная фоновая команда: потомок плюс канал для его stdout.
+///
+/// `Child` держится в главном потоке, чтобы по таймауту его можно было
+/// убить и осиротить (`wait`); stdout вычитывается отдельным потоком,
+/// чтобы переполнение pipe не заблокировало ни потомка, ни нас.
+struct RunningCommand {
+    child: Child,
+    rx: mpsc::Receiver<Option<String>>,
+}
+
 /// Запускает команду в фоне; результат придёт по каналу или таймаут.
-fn spawn_command(program: &str, args: &[&str]) -> mpsc::Receiver<Option<String>> {
+///
+/// Возвращает `None`, если программу не удалось запустить (например,
+/// `nvidia-smi` не установлен) — это не ошибка, метрика просто не будет.
+fn spawn_command(program: &str, args: &[&str]) -> Option<RunningCommand> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+
     let (tx, rx) = mpsc::channel();
-    let program = program.to_string();
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     thread::spawn(move || {
-        let result = Command::new(&program)
-            .args(&args)
-            .output()
+        let mut buf = Vec::new();
+        // Ограничение на вывод: защит от программы, которая льёт гигабайты.
+        let result = stdout
+            .by_ref()
+            .take(MAX_COMMAND_OUTPUT)
+            .read_to_end(&mut buf)
             .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+            .map(|_| String::from_utf8_lossy(&buf).into_owned());
         // Получатель мог отвалииться по таймауту — игнорируем ошибку отправки.
         let _ = tx.send(result);
     });
-    rx
+
+    Some(RunningCommand { child, rx })
+}
+
+/// Максимальный размер stdout одной команды, который мы готов читать.
+const MAX_COMMAND_OUTPUT: u64 = 4 * 1024 * 1024;
+
+/// Забирает результат команды до `deadline`.
+///
+/// Сначала забираем уже готовый результат через `try_recv`: медленная
+/// команда не должна лишать времени остальные (иначе после исчерпания
+/// дедлайна один `recv` обнуляет их все). Ждём блокирующе, только если
+/// канал пуст и время ещё осталось. По таймауту процесс убивается и
+/// осирочивается, чтобы не оставлять сирот.
+fn collect(mut cmd: RunningCommand, deadline: Instant) -> Option<String> {
+    loop {
+        // Готовый результат — забираем немедленно, даже после дедлайна.
+        match cmd.rx.try_recv() {
+            Ok(text) => return finish(cmd, text),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                // Поток-чтенец умер, не прислав результат.
+                let _ = cmd.child.wait();
+                return None;
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            terminate(&mut cmd.child);
+            return None;
+        }
+
+        match cmd.rx.recv_timeout(deadline - now) {
+            Ok(text) => return finish(cmd, text),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = cmd.child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Возвращает stdout, только если процесс завершился успешно.
+fn finish(mut cmd: RunningCommand, text: Option<String>) -> Option<String> {
+    let ok = cmd.child.wait().map(|s| s.success()).unwrap_or(false);
+    if ok {
+        text
+    } else {
+        None
+    }
+}
+
+/// Убивает процесс и осирочивает его (`wait`), чтобы не осталось ни
+/// сироты, ни зомби.
+fn terminate(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn unix_seconds() -> u64 {
@@ -57,15 +139,15 @@ fn unix_seconds() -> u64 {
 fn main() {
     // Внешние команды стартуем первыми: они идут параллельно с окном
     // выборки ЦП и почти всегда успевают раньше него.
-    let nvidia_rx = spawn_command(
+    let nvidia_cmd = spawn_command(
         "nvidia-smi",
         &[
             "--query-gpu=name,memory.used,memory.total",
             "--format=csv,noheader,nounits",
         ],
     );
-    let lspci_rx = spawn_command("lspci", &["-nn"]);
-    let df_rx = spawn_command("df", &["-B1", "-l", "--output=fstype,size,used,avail,target"]);
+    let lspci_cmd = spawn_command("lspci", &["-nn"]);
+    let df_cmd = spawn_command("df", &["-B1", "-l", "--output=fstype,size,used,avail,target"]);
 
     // Окно выборки ЦП: 500 мс между двумя замерами счётчиков /proc/stat.
     let cpu_usage = sample_cpu_usage(CPU_SAMPLE_WINDOW);
@@ -78,19 +160,13 @@ fn main() {
     let uptime_seconds = procfs::read_uptime_seconds();
     let temperature_c = hwmon::read_cpu_temperature_c();
 
-    // Забираем результаты команд с общим дедлайном.
+    // Забираем результаты команд с общим дедлайном. Готовые результаты
+    // достаются даже после дедлайна одной медленной команды; зависшие
+    // процессы убиваются и осирочиваются в collect().
     let deadline = Instant::now() + COMMAND_DEADLINE;
-    let recv = |rx: &mpsc::Receiver<Option<String>>| -> Option<String> {
-        let now = Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        rx.recv_timeout(deadline - now).ok().flatten()
-    };
-
-    let nvidia_stdout = recv(&nvidia_rx);
-    let lspci_stdout = recv(&lspci_rx);
-    let df_stdout = recv(&df_rx);
+    let nvidia_stdout = nvidia_cmd.and_then(|cmd| collect(cmd, deadline));
+    let lspci_stdout = lspci_cmd.and_then(|cmd| collect(cmd, deadline));
+    let df_stdout = df_cmd.and_then(|cmd| collect(cmd, deadline));
 
     let amd_cards = scan_amdgpu_cards();
     let gpus = collect_gpus(nvidia_stdout.as_deref(), &amd_cards, lspci_stdout.as_deref());
@@ -110,8 +186,9 @@ fn main() {
         disks,
     }));
 
-    // Если какая-то команда зависла, её поток всё ещё жив; явный выход
-    // не даёт процессу ждать его завершения.
+    // Все потомки к этому моменту уже осирочены или убиты в collect(),
+    // сирот не остаётся. Явный выход с кодом 0 — просто гарантия чистого
+    // кода возврата, даже если потоки-чтенцы ещё доживают.
     std::process::exit(0);
 }
 
@@ -341,5 +418,69 @@ mod tests {
         let json = build_snapshot_json(&s);
         assert!(json.contains("Card \\\"X\\\", y"));
         assert!(json.contains("/mnt/disk\\\"1"));
+    }
+
+    #[test]
+    fn spawn_missing_program_gives_none() {
+        assert!(spawn_command("sysdash-no-such-program", &[]).is_none());
+    }
+
+    #[test]
+    fn collect_returns_stdout_of_successful_command() {
+        let cmd = spawn_command("echo", &["hello"]).expect("echo должен запуститься");
+        let out = collect(cmd, Instant::now() + Duration::from_secs(5));
+        assert_eq!(out.as_deref(), Some("hello\n"));
+    }
+
+    #[test]
+    fn collect_rejects_failed_command() {
+        let cmd = spawn_command("sh", &["-c", "exit 3"]).expect("sh должен запуститься");
+        let out = collect(cmd, Instant::now() + Duration::from_secs(5));
+        assert_eq!(out, None);
+    }
+
+    #[test]
+    fn collect_kills_and_reaps_hung_command() {
+        // Процесс записывает свой PID в файл и зависает (exec sleep заменяет
+        // оболочку, лишнего потомка не остаётся). После дедлайна collect
+        // обязан убить процесс и осиротить его: /proc/<pid> исчезнуть.
+        let pidfile = std::env::temp_dir().join(format!(
+            "sysdash-hang-test-{}.pid",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&pidfile);
+        let script = format!("echo $$ > '{}'; exec sleep 30", pidfile.display());
+        let cmd = spawn_command("sh", &["-c", &script]).expect("sh должен запуститься");
+
+        // Ждём, пока потомок запишет свой PID (ограниченно, чтобы тест не висел).
+        let mut pid = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                pid = text.trim().parse::<u32>().ok();
+            }
+            if pid.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let pid = pid.expect("sh должен записать PID в файл");
+
+        let out = collect(cmd, Instant::now() + Duration::from_millis(300));
+        assert_eq!(out, None);
+
+        // После возврата collect процесс должен быть мёртв и осирочен:
+        // ни /proc/<pid>, ни зомби быть не должно.
+        for _ in 0..50 {
+            if !std::path::Path::new(&format!("/proc/{}", pid)).exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_file(&pidfile);
+        assert!(
+            !std::path::Path::new(&format!("/proc/{}", pid)).exists(),
+            "зависший процесс {} должен быть убит и осирочен",
+            pid
+        );
     }
 }

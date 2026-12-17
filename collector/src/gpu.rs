@@ -128,16 +128,20 @@ pub fn parse_nvidia_line(line: &str) -> Option<GpuInfo> {
     if name.is_empty() || total_mib == 0 {
         return None;
     }
+    let total_bytes = mib_to_bytes(total_mib)?;
+    let used_bytes = mib_to_bytes(used_mib)?;
     Some(GpuInfo {
         name,
-        vram_total_bytes: mib_to_bytes(total_mib),
-        vram_used_bytes: mib_to_bytes(used_mib),
+        vram_total_bytes: total_bytes,
+        vram_used_bytes: used_bytes,
         vram_used_percent: percent(used_mib, total_mib),
     })
 }
 
-fn mib_to_bytes(mib: u64) -> u64 {
-    mib * 1024 * 1024
+/// МиБ → байты; `None` при переполнении (строчка с абсурдным числом
+/// отбрасывается, а не переводит значение по кругу).
+fn mib_to_bytes(mib: u64) -> Option<u64> {
+    mib.checked_mul(1024)?.checked_mul(1024)
 }
 
 /// Имя устройства из вывода `lspci -nn` по PCI-адресу слота.
@@ -246,6 +250,14 @@ mod tests {
         assert!(parse_nvidia_line("name, 100").is_none());
         assert!(parse_nvidia_line("name, abc, 100").is_none());
         assert!(parse_nvidia_line("name, 100, 0").is_none());
+    }
+
+    #[test]
+    fn rejects_overflowing_nvidia_values() {
+        // Абсурдные числа парсятся как u64, но перевод в байты переполняется:
+        // такая строка должна отбрасываться, а не считать переполненный объём.
+        assert!(parse_nvidia_line("Card, 18446744073709551615, 18446744073709551615").is_none());
+        assert!(parse_nvidia_line("Card, 1, 18446744073709551615").is_none());
     }
 
     #[test]

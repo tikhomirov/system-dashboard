@@ -4,7 +4,7 @@ import org.kde.kirigami as Kirigami
 import org.kde.plasma.components as PlasmaComponents
 
 // Карточка-секция дашборда: рамка с заголовком и произвольным содержимым.
-Frame {
+PlasmaComponents.Frame {
     id: root
 
     property string title: ""
@@ -23,6 +23,9 @@ Frame {
 
         PlasmaComponents.Label {
             text: root.title
+            // Заголовок может содержать недоверенные строки из вывода
+            // утилит (имя GPU) — отображаем как есть, без разметки.
+            textFormat: Text.PlainText
             font.bold: true
             Layout.fillWidth: true
             elide: Text.ElideRight

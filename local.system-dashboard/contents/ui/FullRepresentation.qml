@@ -111,7 +111,7 @@ PlasmaExtras.Representation {
         };
     }
 
-    ScrollView {
+    PlasmaComponents.ScrollView {
         id: scroll
         anchors.fill: parent
 
@@ -194,21 +194,25 @@ PlasmaExtras.Representation {
                     ColumnLayout {
                         PlasmaComponents.Label {
                             visible: root.view !== null && root.view.coreCount !== null
-                            text: root.view.coreCount + " ядер"
+                            text: root.view !== null ? root.view.coreCount + " ядер" : ""
                             font: Kirigami.Theme.smallFont
                             opacity: 0.7
                         }
 
                         PlasmaComponents.Label {
                             visible: root.view !== null && root.view.frequencyMhz !== null
-                            text: Format.formatFrequency(root.view.frequencyMhz)
+                            text: root.view !== null
+                                ? Format.formatFrequency(root.view.frequencyMhz)
+                                : ""
                             font: Kirigami.Theme.smallFont
                             opacity: 0.7
                         }
 
                         PlasmaComponents.Label {
                             visible: root.view !== null && root.view.temperatureC !== null
-                            text: Format.formatTemperature(root.view.temperatureC)
+                            text: root.view !== null
+                                ? Format.formatTemperature(root.view.temperatureC)
+                                : ""
                             font: Kirigami.Theme.smallFont
                         }
                     }
@@ -222,10 +226,12 @@ PlasmaExtras.Representation {
 
                 PlasmaComponents.Label {
                     visible: root.view !== null
-                    text: "Средняя загрузка (1 / 5 / 15 мин): "
-                        + Format.formatLoad(root.view.load1) + " / "
-                        + Format.formatLoad(root.view.load5) + " / "
-                        + Format.formatLoad(root.view.load15)
+                    text: root.view !== null
+                        ? "Средняя загрузка (1 / 5 / 15 мин): "
+                            + Format.formatLoad(root.view.load1) + " / "
+                            + Format.formatLoad(root.view.load5) + " / "
+                            + Format.formatLoad(root.view.load15)
+                        : ""
                     font: Kirigami.Theme.smallFont
                     opacity: 0.85
                 }
@@ -342,11 +348,16 @@ PlasmaExtras.Representation {
 
                             PlasmaComponents.Label {
                                 text: modelData.target
+                                // Точка монтирования — недоверенная строка из вывода df.
+                                textFormat: Text.PlainText
                                 font.bold: true
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
                             }
 
                             PlasmaComponents.Label {
                                 text: modelData.fstype
+                                textFormat: Text.PlainText
                                 font: Kirigami.Theme.smallFont
                                 opacity: 0.6
                             }

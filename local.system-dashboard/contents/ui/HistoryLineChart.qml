@@ -4,8 +4,8 @@ import org.kde.kirigami as Kirigami
 import org.kde.quickcharts as QuickCharts
 
 // График истории одной величины в диапазоне 0–100 %.
-// Каждое изменение значения `value` добавляет точку в историю
-// (до maximumHistory точек, старые отбрасываются).
+// Точка добавляется в историю каждую секунду (по таймеру, даже когда
+// значение не меняется); старых точек больше maximumHistory.
 Item {
     id: root
 
@@ -24,14 +24,21 @@ Item {
         interpolate: true
         direction: QuickCharts.XYChart.ZeroAtEnd
         yRange {
-            minimum: 0
-            maximum: 100
+            // Фиксированный диапазон 0–100 %: границы задаются через
+            // from/to (свойства maximum у диапазона нет).
+            automatic: false
+            from: 0
+            to: 100
             increment: 50
         }
         valueSources: [
             QuickCharts.HistoryProxySource {
                 source: valueSource
                 maximumHistory: root.maximumHistory
+                // Выборка по таймеру: точка добавляется каждую секунду,
+                // даже когда значение не меняется (иначе повторяющиеся
+                // значения не двигали бы историю).
+                interval: 1000
                 fillMode: QuickCharts.HistoryProxySource.FillFromStart
             }
         ]

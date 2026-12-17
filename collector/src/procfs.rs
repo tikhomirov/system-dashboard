@@ -58,8 +58,15 @@ pub fn parse_cpu_stat(content: &str) -> Option<CpuTimes> {
             if nums.len() < 4 {
                 return None;
             }
-            let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
-            let total: u64 = nums.iter().sum();
+            // Сложение с проверкой: битые счётчики из /proc не должны
+            // переводить значение по кругу (паника в debug, мусор в release).
+            let idle = nums[3].checked_add(nums.get(4).copied().unwrap_or(0));
+            let total = nums
+                .iter()
+                .fold(Some(0u64), |acc, x| acc.and_then(|a| a.checked_add(*x)));
+            let (Some(idle), Some(total)) = (idle, total) else {
+                return None;
+            };
             return Some(CpuTimes { idle, total });
         }
     }
@@ -242,12 +249,26 @@ pub fn parse_meminfo(content: &str) -> MemoryInfo {
         None
     };
 
+    // Перевод КиБ в байты с проверкой переполнения: аномальное значение из
+    // /proc отбрасывается в пустую структуру, а не заворачивается по кругу.
+    let kb_to_bytes = |kb: u64| kb.checked_mul(1024);
+    let (Some(total_bytes), Some(used_bytes)) =
+        (kb_to_bytes(total_kb), kb_to_bytes(used_kb))
+    else {
+        return MemoryInfo::empty();
+    };
+    let (Some(swap_total_bytes), Some(swap_used_bytes)) =
+        (kb_to_bytes(swap_total), kb_to_bytes(swap_used))
+    else {
+        return MemoryInfo::empty();
+    };
+
     MemoryInfo {
-        total_bytes: total_kb * 1024,
-        used_bytes: used_kb * 1024,
+        total_bytes,
+        used_bytes,
         used_percent: percent(used_kb, total_kb),
-        swap_total_bytes: swap_total * 1024,
-        swap_used_bytes: swap_used * 1024,
+        swap_total_bytes,
+        swap_used_bytes,
         swap_used_percent: swap_percent,
     }
 }
@@ -290,6 +311,14 @@ mod tests {
     }
 
     #[test]
+    fn cpu_stat_rejects_overflowing_counters() {
+        // Счётчик около u64::MAX: сумма полей переполняется — строка
+        // должна отбрасываться, а не заворачиваться по кругу.
+        let content = format!("cpu  {} 1 1 1 0 0 0 0\n", u64::MAX);
+        assert!(parse_cpu_stat(&content).is_none());
+    }
+
+    #[test]
     fn parses_meminfo_fixture() {
         let content = "\
 MemTotal:       32241568 kB
@@ -327,6 +356,15 @@ Zswap:                 0 kB
         let content = "MemTotal:       1000 kB\nMemFree:         400 kB\n";
         let mem = parse_meminfo(content);
         assert_eq!(mem.used_bytes, 600 * 1024);
+    }
+
+    #[test]
+    fn meminfo_rejects_overflowing_values() {
+        // Аномальный MemTotal: перевод КиБ в байты переполняется —
+        // возвращаем пустую структуру, а не завёрнутое значение.
+        let content = format!("MemTotal:       {} kB\nMemAvailable:    0 kB\n", u64::MAX);
+        let mem = parse_meminfo(&content);
+        assert_eq!(mem, MemoryInfo::empty());
     }
 
     #[test]
