@@ -1,0 +1,23 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Alex",
+                "Email": "alex@localhost"
+            }
+        ],
+        "Category": "System Information",
+        "Description": "Дашборд системных метрик: процессор, память, видеопамять, диски",
+        "EnabledByDefault": true,
+        "FormFactors": [
+            "desktop"
+        ],
+        "Icon": "utilities-system-monitor",
+        "Id": "local.system-dashboard",
+        "License": "GPL-2.0-or-later",
+        "Name": "System Dashboard",
+        "Version": "0.1"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}
